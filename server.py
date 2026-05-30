@@ -188,10 +188,6 @@ async def _run_yfinance_task(task: Callable[[], str]) -> str:
 
 class ApiKeyMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):  # type: ignore[override]
-        if request.url.path == MCP_PATH_NO_SLASH and MCP_PATH_NO_SLASH != MCP_PATH_WITH_SLASH:
-            request.scope["path"] = MCP_PATH_WITH_SLASH
-            request.scope["raw_path"] = MCP_PATH_WITH_SLASH.encode()
-
         if not MCP_API_KEY:
             return await call_next(request)
 
