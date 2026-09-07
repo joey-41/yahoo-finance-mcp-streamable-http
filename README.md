@@ -6,12 +6,12 @@ This project is a Streamable HTTP version of [Alex2Yang97/yahoo-finance-mcp](htt
 
 ## Features
 
-- MCP Streamable HTTP transport (default path: `/mcp/`, compatible with `/mcp`)
+- MCP Streamable HTTP transport (default path: `/mcp`, also accepts `/mcp/`)
 - Yahoo Finance toolset (prices, fundamentals, options, news, recommendations, holders)
 - Health check endpoint: `/healthz`
 - Environment-based configuration for host, port, path, log level, and stateless mode
 - API Key authentication via request header (optional)
-- Concurrency protection for blocking yfinance calls (thread pool + semaphore + overload fast-fail)
+- Concurrency protection for blocking yfinance calls (thread pool + semaphore + overload fast-fail + request timeout)
 
 ## Available Tools
 
@@ -59,6 +59,7 @@ Default runtime:
 | `MCP_MAX_CONCURRENT_YF_REQUESTS` | `32` | Maximum in-flight yfinance tasks allowed by semaphore |
 | `MCP_YF_THREAD_WORKERS` | `16` | Worker count for the dedicated yfinance thread pool |
 | `MCP_YF_ACQUIRE_TIMEOUT_SECONDS` | `2.0` | Timeout while waiting for yfinance concurrency slot |
+| `MCP_YF_REQUEST_TIMEOUT_SECONDS` | `60.0` | Timeout for a single yfinance request/network call |
 | `MCP_UVICORN_LIMIT_CONCURRENCY` | `0` | Uvicorn global concurrency cap (`0` = unlimited) |
 
 Example:
@@ -89,6 +90,15 @@ When `MCP_API_KEY` is set, requests to MCP endpoints must include one of:
 
 ## Docker
 
+Docker Compose (recommended, matches the shipped `compose.yaml`):
+
+```bash
+cp .env.example .env     # set a strong MCP_API_KEY first
+docker compose up -d --build
+```
+
+Standalone `docker run`:
+
 ```bash
 docker build -t yahoo-finance-mcp-http .
 docker run -d \
@@ -109,15 +119,28 @@ server {
     listen 80;
     server_name your-domain.com;
 
-    location /mcp {
-        proxy_pass http://127.0.0.1:8000/mcp;
-        proxy_http_version 1.1;
-        proxy_set_header Host $host;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    return 301 https://your-domain.com$request_uri;
+}
+
+server {
+    listen 443 ssl;
+    server_name your-domain.com;
+
+    ssl_certificate     /etc/letsencrypt/live/your-domain.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/your-domain.com/privkey.pem;
+
+    # Normalize the trailing-slash URL at the TLS layer so it never
+    # degrades to an HTTP redirect (keeps POST method/body intact).
+    location = /mcp/ {
+        return 308 https://your-domain.com/mcp;
     }
 
-    location /healthz {
-        proxy_pass http://127.0.0.1:8000/healthz;
+    location / {
+        proxy_pass         http://127.0.0.1:8000;
+        proxy_http_version 1.1;
+        proxy_set_header   Host $host;
+        proxy_set_header   X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header   X-Forwarded-Proto $scheme;
     }
 }
 ```
@@ -126,7 +149,11 @@ server {
 
 After deployment, use the following URL in MCP clients:
 
-- `https://your-domain.com/mcp/` (recommended)
+- `https://your-domain.com/mcp` (recommended — canonical, no trailing slash)
+
+The server also accepts `https://your-domain.com/mcp/`; with the nginx rule above
+it is a 308 redirect that stays on HTTPS, so clients that follow redirects work
+either way.
 
 ## cURL Example (Initialize)
 

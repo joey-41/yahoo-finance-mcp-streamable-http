@@ -1,10 +1,19 @@
+"""Yahoo Finance MCP server with Streamable HTTP transport.
+
+Exposes Yahoo Finance data (prices, fundamentals, options, news, ratings, holders)
+over the MCP Streamable HTTP transport, optionally protected by an API key.
+"""
+
 import asyncio
 import atexit
 import json
+import logging
 import os
 from concurrent.futures import ThreadPoolExecutor
 from enum import Enum
 from typing import Any, Callable
+
+logger = logging.getLogger("yahoo-finance-mcp")
 
 import pandas as pd
 import uvicorn
@@ -91,6 +100,7 @@ MCP_API_KEY_HEADER = os.getenv("MCP_API_KEY_HEADER", "X-API-Key")
 MCP_MAX_CONCURRENT_YF_REQUESTS = _env_int("MCP_MAX_CONCURRENT_YF_REQUESTS", 32, minimum=1)
 MCP_YF_THREAD_WORKERS = _env_int("MCP_YF_THREAD_WORKERS", 16, minimum=1)
 MCP_YF_ACQUIRE_TIMEOUT_SECONDS = _env_float("MCP_YF_ACQUIRE_TIMEOUT_SECONDS", 2.0, minimum=0.1)
+MCP_YF_REQUEST_TIMEOUT_SECONDS = _env_float("MCP_YF_REQUEST_TIMEOUT_SECONDS", 60.0, minimum=1.0)
 MCP_UVICORN_LIMIT_CONCURRENCY = _env_int("MCP_UVICORN_LIMIT_CONCURRENCY", 0, minimum=0)
 MCP_PATH_NO_SLASH, MCP_PATH_WITH_SLASH = _normalize_mcp_path(MCP_PATH)
 
@@ -171,6 +181,13 @@ async def _run_yfinance_task(task: Callable[[], str]) -> str:
         )
         acquired = True
     except asyncio.TimeoutError:
+        logger.warning(
+            "yfinance concurrency slot not acquired within %.1fs "
+            "(max_concurrent=%s, workers=%s)",
+            MCP_YF_ACQUIRE_TIMEOUT_SECONDS,
+            MCP_MAX_CONCURRENT_YF_REQUESTS,
+            MCP_YF_THREAD_WORKERS,
+        )
         return (
             "Error: server is busy with too many concurrent Yahoo Finance requests. "
             "Please retry in a few seconds."
@@ -178,8 +195,18 @@ async def _run_yfinance_task(task: Callable[[], str]) -> str:
 
     try:
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(YFINANCE_THREAD_POOL, task)
+        return await asyncio.wait_for(
+            loop.run_in_executor(YFINANCE_THREAD_POOL, task),
+            timeout=MCP_YF_REQUEST_TIMEOUT_SECONDS,
+        )
+    except asyncio.TimeoutError:
+        logger.warning("yfinance request timed out after %.1fs", MCP_YF_REQUEST_TIMEOUT_SECONDS)
+        return (
+            f"Error: Yahoo Finance request timed out after {MCP_YF_REQUEST_TIMEOUT_SECONDS:.0f}s. "
+            "Please retry."
+        )
     except Exception as exc:
+        logger.warning("yfinance request failed: %s", exc)
         return f"Error: yfinance request execution failed: {exc}"
     finally:
         if acquired:
@@ -199,6 +226,7 @@ class ApiKeyMiddleware(BaseHTTPMiddleware):
             provided_key = _extract_auth_bearer_token(request.headers.get("Authorization"))
 
         if provided_key != MCP_API_KEY:
+            logger.warning("Unauthorized request to %s (missing or invalid API key)", request.url.path)
             return JSONResponse({"error": "Unauthorized"}, status_code=401)
 
         return await call_next(request)
@@ -211,11 +239,6 @@ async def healthz(_: Request) -> Response:
             "status": "ok",
             "service": "yfinance-streamable-http",
             "transport": "streamable-http",
-            "mcp_path": MCP_PATH_NO_SLASH,
-            "mcp_path_with_slash": MCP_PATH_WITH_SLASH,
-            "stateless": MCP_STATELESS_HTTP,
-            "max_concurrent_yfinance_requests": MCP_MAX_CONCURRENT_YF_REQUESTS,
-            "yfinance_thread_workers": MCP_YF_THREAD_WORKERS,
         }
     )
 
@@ -580,6 +603,10 @@ def _get_recommendations_sync(ticker: str, recommendation_type: str, months_back
 
 
 if __name__ == "__main__":
+    logging.basicConfig(
+        level=MCP_LOG_LEVEL,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
     app = yfinance_server.streamable_http_app()
     app.add_middleware(ApiKeyMiddleware)
 
@@ -587,13 +614,22 @@ if __name__ == "__main__":
         MCP_UVICORN_LIMIT_CONCURRENCY if MCP_UVICORN_LIMIT_CONCURRENCY > 0 else None
     )
 
-    print(
-        "Starting Yahoo Finance MCP Streamable HTTP server "
-        f"on {MCP_HOST}:{MCP_PORT}{MCP_PATH_WITH_SLASH}; "
-        f"api_key_enabled={'yes' if MCP_API_KEY else 'no'}; "
-        f"yf_max_concurrency={MCP_MAX_CONCURRENT_YF_REQUESTS}; "
-        f"yf_thread_workers={MCP_YF_THREAD_WORKERS}; "
-        f"uvicorn_limit_concurrency={uvicorn_limit_concurrency or 'unlimited'}"
+    logger.info(
+        "Starting Yahoo Finance MCP Streamable HTTP server on %s:%s%s; "
+        "api_key_enabled=%s; stateless=%s; "
+        "yf_max_concurrency=%s; yf_thread_workers=%s; "
+        "yf_acquire_timeout=%.1fs; yf_request_timeout=%.0fs; "
+        "uvicorn_limit_concurrency=%s",
+        MCP_HOST,
+        MCP_PORT,
+        MCP_PATH_WITH_SLASH,
+        "yes" if MCP_API_KEY else "no",
+        MCP_STATELESS_HTTP,
+        MCP_MAX_CONCURRENT_YF_REQUESTS,
+        MCP_YF_THREAD_WORKERS,
+        MCP_YF_ACQUIRE_TIMEOUT_SECONDS,
+        MCP_YF_REQUEST_TIMEOUT_SECONDS,
+        uvicorn_limit_concurrency or "unlimited",
     )
     config = uvicorn.Config(
         app,

@@ -6,12 +6,12 @@
 
 ## 功能特性
 
-- 支持 MCP Streamable HTTP 传输（默认路径 `/mcp/`，兼容 `/mcp`）
+- 支持 MCP Streamable HTTP 传输（默认路径 `/mcp`，兼容 `/mcp/`）
 - 提供 Yahoo Finance 常用能力（行情、财报、期权、新闻、评级、持仓）
 - 提供健康检查端点：`/healthz`
 - 支持通过环境变量配置监听地址、端口、路径、日志级别和无状态模式
 - 支持 API Key 鉴权（可选）
-- 针对高并发场景增加保护（线程池隔离 + 并发信号量 + 快速失败）
+- 针对高并发场景增加保护（线程池隔离 + 并发信号量 + 快速失败 + 请求超时）
 
 ## 可用工具
 
@@ -59,6 +59,7 @@ python server.py
 | `MCP_MAX_CONCURRENT_YF_REQUESTS` | `32` | 允许同时执行的 yfinance 任务上限（信号量） |
 | `MCP_YF_THREAD_WORKERS` | `16` | 专用 yfinance 线程池工作线程数 |
 | `MCP_YF_ACQUIRE_TIMEOUT_SECONDS` | `2.0` | 等待并发槽位的超时时间（秒） |
+| `MCP_YF_REQUEST_TIMEOUT_SECONDS` | `60.0` | 单次 yfinance 请求/网络调用的超时时间（秒） |
 | `MCP_UVICORN_LIMIT_CONCURRENCY` | `0` | Uvicorn 全局并发上限（`0` 表示不限制） |
 
 基础示例：
@@ -89,6 +90,15 @@ python server.py
 
 ## Docker 部署
 
+推荐使用仓库自带的 `compose.yaml`（与线上实际部署一致）：
+
+```bash
+cp .env.example .env    # 先设置强 MCP_API_KEY
+docker compose up -d --build
+```
+
+单独使用 `docker run`：
+
 ```bash
 docker build -t yahoo-finance-mcp-http .
 docker run -d \
@@ -109,15 +119,27 @@ server {
     listen 80;
     server_name your-domain.com;
 
-    location /mcp {
-        proxy_pass http://127.0.0.1:8000/mcp;
-        proxy_http_version 1.1;
-        proxy_set_header Host $host;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    return 301 https://your-domain.com$request_uri;
+}
+
+server {
+    listen 443 ssl;
+    server_name your-domain.com;
+
+    ssl_certificate     /etc/letsencrypt/live/your-domain.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/your-domain.com/privkey.pem;
+
+    # 在 TLS 层归一化带尾斜杠的 URL，避免降级为 HTTP 重定向（保留 POST 方法与请求体）
+    location = /mcp/ {
+        return 308 https://your-domain.com/mcp;
     }
 
-    location /healthz {
-        proxy_pass http://127.0.0.1:8000/healthz;
+    location / {
+        proxy_pass         http://127.0.0.1:8000;
+        proxy_http_version 1.1;
+        proxy_set_header   Host $host;
+        proxy_set_header   X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header   X-Forwarded-Proto $scheme;
     }
 }
 ```
@@ -126,7 +148,9 @@ server {
 
 部署完成后，在 MCP 客户端中使用：
 
-- `https://your-domain.com/mcp/`（推荐）
+- `https://your-domain.com/mcp`（推荐——标准写法，不带尾斜杠）
+
+服务端也兼容 `https://your-domain.com/mcp/`；配合上面的 nginx 规则，它会以 308 重定向且保持在 HTTPS 上，跟随重定向的客户端两种写法都能用。
 
 ## cURL 初始化示例
 

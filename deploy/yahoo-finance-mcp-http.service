@@ -9,8 +9,8 @@ WorkingDirectory=/opt/yahoo-finance-mcp-streamable-http
 Environment="MCP_HOST=0.0.0.0"
 Environment="MCP_PORT=8000"
 Environment="MCP_PATH=/mcp"
-Environment="MCP_API_KEY=replace-with-strong-key"
-Environment="MCP_API_KEY_HEADER=X-API-Key"
+Environment="MCP_STATELESS_HTTP=false"
+EnvironmentFile=-/opt/yahoo-finance-mcp-streamable-http/.env
 ExecStart=/opt/yahoo-finance-mcp-streamable-http/.venv/bin/python /opt/yahoo-finance-mcp-streamable-http/server.py
 Restart=always
 RestartSec=3
